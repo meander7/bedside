@@ -1,0 +1,17 @@
+{
+  "name": "Bedside — reading tracker",
+  "short_name": "Bedside",
+  "description": "Your to-be-read pile, what you're reading, and everything you've finished.",
+  "id": "./",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#16182A",
+  "theme_color": "#16182A",
+  "orientation": "portrait",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}
