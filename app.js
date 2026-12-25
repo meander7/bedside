@@ -29,7 +29,7 @@ const C = {
 const newBook = (fields) => ({
   id: uid(), title: "", author: "", cover: null, pages: null, year: null, isbn: "",
   shelf: "tbr", addedAt: today(), startedAt: null, finishedAt: null,
-  rating: 0, review: "", progress: 0, order: Date.now(), ...fields,
+  rating: 0, review: "", progress: 0, order: Date.now(), format: "print", source: "", extId: null, ...fields,
 });
 
 // ---------- Open Library ----------
@@ -48,6 +48,144 @@ async function searchBooks(q) {
     year: d.first_publish_year || null,
     isbn: isIsbn ? q.replace(/-/g, "") : (d.isbn || [])[0] || "",
   }));
+}
+
+// ---------- formats & sources ----------
+const FORMATS = { print: "Print", ebook: "Ebook", audiobook: "Audiobook" };
+const FORMAT_ICON = { print: "📕", ebook: "📱", audiobook: "🎧" };
+const SOURCE_SUGGESTIONS = ["Libby", "Hoopla", "Audible", "Kindle", "Library", "Bought", "Borrowed", "Gift"];
+const norm = (s) => (s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+const dayOf = (ts) => { const d = new Date(ts); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+const guessFormat = (s) => /audio/i.test(s || "") ? "audiobook" : /kindle|ebook|e-book|epub|digital/i.test(s || "") ? "ebook" : null;
+
+// ---------- library imports ----------
+// Both importers produce "candidates" for the review sheet:
+// { extId, title, author, isbn, cover, format, source, startedAt, finishedAt, active, suggested, note }
+const LOAN_DAYS = 21;
+
+// Libby: Shelf → Timeline → Actions → Export Timeline → Data (JSON). One entry per activity.
+function parseLibby(text) {
+  let data;
+  try { data = JSON.parse(text.trim()); } catch (e) { throw new Error("That isn't a Libby data export. In Libby choose Export Timeline → Data, not Spreadsheet or Web page."); }
+  const items = Array.isArray(data) ? data : data.timeline;
+  if (!Array.isArray(items)) throw new Error("That file doesn't look like a Libby timeline export.");
+  const groups = {};
+  items.forEach((it) => {
+    const title = typeof it.title === "string" ? it.title : it.title && it.title.text;
+    if (!title) return;
+    const author = it.author || "";
+    const key = (it.title && it.title.titleId) || norm(title) + "|" + norm(author);
+    const fmt = (it.cover && it.cover.format) || it.format || "";
+    const g = groups[key] || (groups[key] = {
+      extId: "libby:" + key, title, author, isbn: it.isbn || "", cover: (it.cover && it.cover.url) || null,
+      format: guessFormat(fmt) || (/magazine/i.test(fmt) ? "ebook" : "ebook"), source: "Libby", events: [],
+    });
+    const ts = typeof it.timestamp === "number" ? it.timestamp : Date.parse(it.timestamp);
+    const m = String(it.details || "").match(/(\d+)\s*day/i);
+    if (!isNaN(ts)) g.events.push({ activity: String(it.activity || "").toLowerCase(), ts, days: m ? +m[1] : null });
+  });
+  return Object.values(groups).map(({ events, ...g }) => {
+    const borrows = events.filter((e) => e.activity.includes("borrow")).sort((a, b) => a.ts - b.ts);
+    const returns = events.filter((e) => e.activity.includes("return")).sort((a, b) => a.ts - b.ts);
+    if (!borrows.length) return { ...g, startedAt: null, finishedAt: null, active: false, suggested: "tbr", note: "On hold / wish list" };
+    const first = borrows[0], last = borrows[borrows.length - 1];
+    const ret = returns.length && returns[returns.length - 1].ts >= last.ts ? returns[returns.length - 1].ts : null;
+    const loanEnd = ret || last.ts + (last.days || LOAN_DAYS) * 864e5;
+    const active = !ret && loanEnd > Date.now();
+    return {
+      ...g, startedAt: dayOf(first.ts), finishedAt: active ? null : dayOf(Math.min(loanEnd, Date.now())), active,
+      suggested: active ? "reading" : "finished",
+      note: `${active ? "Borrowed now" : ret ? "Returned" : "Loan ended"}${borrows.length > 1 ? ` · borrowed ${borrows.length}×` : ""}`,
+    };
+  });
+}
+
+// Hoopla: unofficial — the same connection hoopladigital.com uses. Needs the relay (RELAY.md).
+const HOOPLA_ART = (key) => (key ? `https://cover.hoopladigital.com/${key}_270.jpeg` : null);
+const HOOPLA_BOOK_KINDS = { EBOOK: "ebook", AUDIOBOOK: "audiobook", COMIC: "ebook" };
+
+async function hooplaCall(relay, path, { token, json, form } = {}) {
+  if (!relay) { const e = new Error("Hoopla needs the relay. Add its address below."); e.blocked = true; throw e; }
+  let res;
+  try {
+    res = await fetch(`${relay.replace(/\/+$/, "")}/hoopla${path}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": form ? "application/x-www-form-urlencoded" : "application/json",
+        ...(token ? { Authorization: `Bearer ${token.replace(/^Bearer\s+/i, "")}` } : {}),
+      },
+      body: form ? new URLSearchParams(form).toString() : JSON.stringify(json),
+    });
+  } catch (e) {
+    const err = new Error("Couldn't reach the relay. Check its address, and that it has the latest code from RELAY.md."); err.blocked = true; throw err;
+  }
+  if (res.status === 401 || res.status === 403) { const e = new Error("Hoopla rejected the sign-in."); e.auth = true; throw e; }
+  if (res.status === 404) { const e = new Error("The relay doesn't know about Hoopla yet — update its code (see RELAY.md)."); e.blocked = true; throw e; }
+  if (!res.ok) throw new Error(`Hoopla answered with an error (${res.status}).`);
+  return res.json();
+}
+
+async function hooplaLogin(relay, username, password) {
+  const r = await hooplaCall(relay, "/core/tokens", { form: { username, password } });
+  if (!r.token || (r.tokenStatus && r.tokenStatus !== "SUCCESS")) { const e = new Error("Hoopla didn't accept that email and password."); e.auth = true; throw e; }
+  return r.token;
+}
+
+const historyQuery = (bang) => `query GetPatronHistoryQuery($page: ConstrainNumberMIN1${bang}, $pageSize: ConstrainNumberMIN1${bang}) {
+  history(criteria: {pagination: {page: $page, pageSize: $pageSize}}) {
+    id borrowedDate
+    title { id artKey title titleId kind { name } primaryArtist { name } playbackPosition { percentComplete } }
+  }
+}`;
+
+async function hooplaHistory(relay, token) {
+  const rows = [];
+  let bang = "";
+  for (let page = 1; page <= 40; page++) {
+    let r = await hooplaCall(relay, "/graphql", { token, json: { operationName: "GetPatronHistoryQuery", variables: { page, pageSize: 25 }, query: historyQuery(bang) } });
+    if (r.errors && !bang && /type|nullable|non-null/i.test(JSON.stringify(r.errors))) {
+      bang = "!";
+      r = await hooplaCall(relay, "/graphql", { token, json: { operationName: "GetPatronHistoryQuery", variables: { page, pageSize: 25 }, query: historyQuery(bang) } });
+    }
+    if (r.errors && !(r.data && r.data.history)) {
+      const msg = JSON.stringify(r.errors);
+      if (/auth|token|unauthor|login/i.test(msg)) { const e = new Error("Hoopla signed you out."); e.auth = true; throw e; }
+      throw new Error("Hoopla changed something and the history couldn't be read.");
+    }
+    const items = (r.data && r.data.history) || [];
+    rows.push(...items);
+    if (items.length < 25) break;
+  }
+  return rows;
+}
+
+function hooplaCandidates(rows) {
+  const groups = {};
+  rows.forEach((h) => {
+    const t = h.title || {};
+    const format = HOOPLA_BOOK_KINDS[t.kind && t.kind.name];
+    if (!format || !t.title) return; // skip movies, music, TV
+    const key = t.titleId || t.id || norm(t.title);
+    const ts = typeof h.borrowedDate === "number" ? h.borrowedDate : Date.parse(h.borrowedDate);
+    const g = groups[key] || (groups[key] = {
+      extId: "hoopla:" + key, title: t.title, author: (t.primaryArtist && t.primaryArtist.name) || "", isbn: "",
+      cover: HOOPLA_ART(t.artKey), format, source: "Hoopla", borrows: [], pct: null,
+    });
+    if (!isNaN(ts)) g.borrows.push(ts);
+    const p = t.playbackPosition && t.playbackPosition.percentComplete;
+    if (p != null) g.pct = p > 1 ? p / 100 : p;
+  });
+  return Object.values(groups).map(({ borrows, pct, ...g }) => {
+    borrows.sort((a, b) => a - b);
+    const first = borrows[0], last = borrows[borrows.length - 1];
+    const active = last ? last + LOAN_DAYS * 864e5 > Date.now() : false;
+    const end = last ? dayOf(Math.min(last + LOAN_DAYS * 864e5, Date.now())) : null;
+    const suggested = active && !(pct >= 0.95) ? "reading" : pct != null && pct < 0.5 ? "dnf" : "finished";
+    return {
+      ...g, startedAt: first ? dayOf(first) : null, finishedAt: suggested === "reading" ? null : end, active,
+      suggested, note: [active ? "Borrowed now" : "Loan ended", pct != null && `${Math.round(pct * 100)}% through`, borrows.length > 1 && `borrowed ${borrows.length}×`].filter(Boolean).join(" · "),
+    };
+  });
 }
 
 // ---------- CSV ----------
@@ -71,10 +209,10 @@ function parseCSV(text) {
 }
 const csvCell = (v) => { const s = v == null ? "" : String(v); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
 
-const EXPORT_COLS = ["Title", "Author", "ISBN", "Pages", "Year", "Shelf", "Date Added", "Date Started", "Date Finished", "Rating", "Review", "Cover"];
+const EXPORT_COLS = ["Title", "Author", "ISBN", "Pages", "Year", "Shelf", "Date Added", "Date Started", "Date Finished", "Rating", "Review", "Cover", "Format", "Source"];
 function toCSV(books) {
   const lines = [EXPORT_COLS.join(",")];
-  books.forEach((b) => lines.push([b.title, b.author, b.isbn, b.pages, b.year, b.shelf, b.addedAt, b.startedAt, b.finishedAt, b.rating || "", b.review, b.cover].map(csvCell).join(",")));
+  books.forEach((b) => lines.push([b.title, b.author, b.isbn, b.pages, b.year, b.shelf, b.addedAt, b.startedAt, b.finishedAt, b.rating || "", b.review, b.cover, b.format || "print", b.source || ""].map(csvCell).join(",")));
   return lines.join("\n");
 }
 
@@ -87,7 +225,8 @@ function fromCSV(text) {
   const iT = col("title"), iA = col("author", "authors"), iI = col("isbn13", "isbn", "isbn/uid"), iP = col("pages", "number of pages"),
     iY = col("year", "original publication year", "year published"), iS = col("shelf", "exclusive shelf", "read status"),
     iAd = col("date added"), iSt = col("date started"), iF = col("date finished", "date read", "last date read"),
-    iR = col("rating", "my rating", "star rating"), iRv = col("review", "my review"), iC = col("cover");
+    iR = col("rating", "my rating", "star rating"), iRv = col("review", "my review"), iC = col("cover"),
+    iFm = col("format", "binding"), iSrc = col("source");
   if (iT < 0) throw new Error("No Title column found");
   const normDate = (s) => { if (!s) return null; const m = s.trim().match(/^(\d{4})[\/-](\d{1,2})[\/-](\d{1,2})/); return m ? `${m[1]}-${pad(m[2])}-${pad(m[3])}` : null; };
   const normShelf = (s) => {
@@ -115,6 +254,8 @@ function fromCSV(text) {
       rating: parseFloat(get(r, iR)) || 0,
       review: get(r, iRv),
       cover: get(r, iC) || null,
+      format: guessFormat(get(r, iFm)) || "print",
+      source: get(r, iSrc),
       order: Date.now() + idx,
     });
   }).filter(Boolean);
@@ -161,6 +302,7 @@ function Stars({ value, onChange, size = 22 }) {
   );
 }
 
+const fmtTag = (b) => (b.format && b.format !== "print" ? ` · ${FORMAT_ICON[b.format]}` : "");
 const btn = (bg = C.accent, fg = "#1a1a1a") => ({ background: bg, color: fg, padding: "10px 16px", borderRadius: 12, fontWeight: 600, fontSize: 15 });
 const ghost = { background: "transparent", color: C.dim, padding: "8px 10px", borderRadius: 10, fontSize: 14 };
 const input = { width: "100%", background: C.card2, color: C.text, padding: "12px 14px", borderRadius: 12, fontSize: 16, outline: "none" };
@@ -200,7 +342,7 @@ function ReadingView({ books, update, open, finish }) {
         <div onClick={() => open(b)}><Cover book={b} w={70} /></div>
         <div style={{ flex: 1, minWidth: 0 }}>
           <div onClick={() => open(b)} style={{ fontFamily: "Georgia, serif", fontSize: 18, lineHeight: 1.2 }}>{b.title}</div>
-          <div style={{ color: C.dim, fontSize: 14, marginTop: 2 }}>{b.author}</div>
+          <div style={{ color: C.dim, fontSize: 14, marginTop: 2 }}>{b.author}{fmtTag(b)}{b.source ? ` · ${b.source}` : ""}</div>
           {b.startedAt && <div style={{ color: C.dim, fontSize: 12, marginTop: 4 }}>Started {fmtDate(b.startedAt)}</div>}
           <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 10 }}>
             <span style={{ fontSize: 13, color: C.dim }}>Page</span>
@@ -234,7 +376,7 @@ function TbrView({ books, open, update, reorder }) {
           <div onClick={() => open(b)}><Cover book={b} w={42} /></div>
           <div onClick={() => open(b)} style={{ flex: 1, minWidth: 0 }}>
             <div style={{ fontFamily: "Georgia, serif", fontSize: 16, lineHeight: 1.2, overflow: "hidden", textOverflow: "ellipsis" }}>{b.title}</div>
-            <div style={{ color: C.dim, fontSize: 13 }}>{b.author}{b.pages ? ` · ${b.pages}p` : ""}</div>
+            <div style={{ color: C.dim, fontSize: 13 }}>{b.author}{b.pages && b.format !== "audiobook" ? ` · ${b.pages}p` : ""}{fmtTag(b)}</div>
           </div>
           {!q && (
             <div style={{ display: "flex", flexDirection: "column" }}>
@@ -249,15 +391,23 @@ function TbrView({ books, open, update, reorder }) {
   );
 }
 
-function FinishedView({ books, open }) {
+function FinishedView({ books: allBooks, open }) {
   const [view, setView] = useState("list");
-  if (!books.length) return <Empty icon="🌙" text="No finished books yet" sub="They'll collect here as you read." />;
+  const [fmt, setFmt] = useState("all");
+  if (!allBooks.length) return <Empty icon="🌙" text="No finished books yet" sub="They'll collect here as you read." />;
+  const fmtsPresent = Object.keys(FORMATS).filter((f) => allBooks.some((b) => (b.format || "print") === f));
+  const books = fmt === "all" ? allBooks : allBooks.filter((b) => (b.format || "print") === fmt);
   const byYear = {};
   books.forEach((b) => { const y = (b.finishedAt || "Undated").slice(0, 4); (byYear[y] = byYear[y] || []).push(b); });
   const years = Object.keys(byYear).sort((a, b) => b.localeCompare(a));
   return (
     <>
-      <div style={{ display: "flex", justifyContent: "flex-end", gap: 4, marginBottom: 6 }}>
+      <div style={{ display: "flex", justifyContent: "flex-end", gap: 4, marginBottom: 6, alignItems: "center" }}>
+        {fmtsPresent.length > 1 && <div style={{ display: "flex", gap: 4, marginRight: "auto", overflowX: "auto" }}>
+          {["all", ...fmtsPresent].map((f) => (
+            <button key={f} onClick={() => setFmt(f)} style={{ ...ghost, padding: "6px 8px", color: fmt === f ? C.accent : C.dim }}>{f === "all" ? "All" : FORMAT_ICON[f]}</button>
+          ))}
+        </div>}
         {["list", "grid"].map((v) => (
           <button key={v} onClick={() => setView(v)} style={{ ...ghost, color: view === v ? C.accent : C.dim }}>{v === "list" ? "☰ List" : "▦ Covers"}</button>
         ))}
@@ -276,7 +426,7 @@ function FinishedView({ books, open }) {
               <Cover book={b} w={42} />
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div style={{ fontFamily: "Georgia, serif", fontSize: 16, lineHeight: 1.2 }}>{b.title}</div>
-                <div style={{ color: C.dim, fontSize: 13 }}>{b.author}</div>
+                <div style={{ color: C.dim, fontSize: 13 }}>{b.author}{fmtTag(b)}</div>
                 <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 4 }}>
                   {b.rating > 0 && <Stars value={b.rating} size={14} />}
                   {b.finishedAt && <span style={{ fontSize: 12, color: C.dim }}>{fmtDate(b.finishedAt)}</span>}
@@ -291,7 +441,7 @@ function FinishedView({ books, open }) {
   );
 }
 
-function StatsView({ books, settings, setSettings, onImport, onReplaceAll }) {
+function StatsView({ books, settings, setSettings, onImport, onReplaceAll, onLibby, onHoopla }) {
   const year = new Date().getFullYear();
   const [y, setY] = useState(year);
   const fileRef = useRef(null);
@@ -384,7 +534,7 @@ function StatsView({ books, settings, setSettings, onImport, onReplaceAll }) {
         </div>
       </div>
 
-      {(top.length > 0 || topAuthor) && (
+      {(top.length > 0 || (topAuthor && topAuthor[1] > 1)) && (
         <div style={{ background: C.card, borderRadius: 16, padding: 16, marginBottom: 12 }}>
           {top.length > 0 && <>
             <div style={{ fontSize: 13, color: C.dim, marginBottom: 10 }}>Favorites</div>
@@ -400,6 +550,33 @@ function StatsView({ books, settings, setSettings, onImport, onReplaceAll }) {
           {topAuthor && topAuthor[1] > 1 && <div style={{ fontSize: 14, marginTop: 12 }}>Most read author: <b>{topAuthor[0]}</b> ({topAuthor[1]})</div>}
         </div>
       )}
+
+      {inYear.length > 0 && (() => {
+        const byFmt = {}, bySrc = {};
+        inYear.forEach((b) => { const f = b.format || "print"; byFmt[f] = (byFmt[f] || 0) + 1; if (b.source) bySrc[b.source] = (bySrc[b.source] || 0) + 1; });
+        const srcs = Object.entries(bySrc).sort((a, b) => b[1] - a[1]);
+        if (Object.keys(byFmt).length < 2 && !srcs.length) return null;
+        return (
+          <div style={{ background: C.card, borderRadius: 16, padding: 16, marginBottom: 12 }}>
+            <div style={{ fontSize: 13, color: C.dim, marginBottom: 10 }}>How you read</div>
+            <div style={{ display: "flex", height: 12, borderRadius: 6, overflow: "hidden", marginBottom: 8 }}>
+              {Object.keys(FORMATS).filter((f) => byFmt[f]).map((f, i) => <div key={f} style={{ flex: byFmt[f], background: [C.accent, C.accent2, C.good][i] }} />)}
+            </div>
+            <div style={{ display: "flex", gap: 14, flexWrap: "wrap", fontSize: 14 }}>
+              {Object.keys(FORMATS).filter((f) => byFmt[f]).map((f) => <span key={f}>{FORMAT_ICON[f]} {byFmt[f]} {FORMATS[f].toLowerCase()}{byFmt[f] === 1 || f === "print" ? "" : "s"}</span>)}
+            </div>
+            {srcs.length > 0 && <div style={{ fontSize: 13, color: C.dim, marginTop: 10 }}>{srcs.map(([k, n]) => `${k} ${n}`).join(" · ")}</div>}
+          </div>
+        );
+      })()}
+
+      <div style={{ background: C.card, borderRadius: 16, padding: 16, marginBottom: 12 }}>
+        <div style={{ fontSize: 13, color: C.dim, marginBottom: 10 }}>Bring in from your library apps</div>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+          <button style={btn(C.card2, C.text)} onClick={onLibby}>Libby</button>
+          <button style={btn(C.card2, C.text)} onClick={onHoopla}>Hoopla{settings.hoopla?.token ? " ✓" : ""}</button>
+        </div>
+      </div>
 
       <div style={{ background: C.card, borderRadius: 16, padding: 16, marginBottom: 12 }}>
         <div style={{ fontSize: 13, color: C.dim, marginBottom: 10 }}>Your data (stored only on this phone)</div>
@@ -464,6 +641,8 @@ function AddSheet({ onClose, onAdd, existing, defaultShelf }) {
   const [shelf, setShelf] = useState(defaultShelf === "finished" ? "finished" : defaultShelf === "reading" ? "reading" : "tbr");
   const [manual, setManual] = useState(false);
   const [scan, setScan] = useState(false);
+  const [format, setFormat] = useState(() => load("bedside:last-format", "print"));
+  useEffect(() => save("bedside:last-format", format), [format]);
   const [m, setM] = useState({ title: "", author: "", pages: "" });
   const [added, setAdded] = useState({});
   const canScan = "BarcodeDetector" in window;
@@ -478,7 +657,7 @@ function AddSheet({ onClose, onAdd, existing, defaultShelf }) {
 
   const shelfFields = (s) => s === "reading" ? { startedAt: today() } : s === "finished" ? { finishedAt: today() } : {};
   const add = (r) => {
-    onAdd(newBook({ title: r.title, author: r.author, cover: r.cover, pages: r.pages, year: r.year, isbn: r.isbn, shelf, ...shelfFields(shelf) }));
+    onAdd(newBook({ title: r.title, author: r.author, cover: r.cover, pages: r.pages, year: r.year, isbn: r.isbn, shelf, format, ...shelfFields(shelf) }));
     setAdded({ ...added, [r.key]: true });
   };
   const owned = (r) => added[r.key] || existing.some((b) => b.title.toLowerCase() === r.title.toLowerCase() && (b.author || "").toLowerCase() === (r.author || "").toLowerCase());
@@ -490,6 +669,11 @@ function AddSheet({ onClose, onAdd, existing, defaultShelf }) {
           <button key={s} onClick={() => setShelf(s)} style={{ ...btn(shelf === s ? C.accent : C.card, shelf === s ? "#1a1a1a" : C.dim), padding: "6px 12px", fontSize: 13 }}>{SHELVES[s]}</button>
         ))}
       </div>
+      <div style={{ display: "flex", gap: 4, marginBottom: 12 }}>
+        {Object.keys(FORMATS).map((f) => (
+          <button key={f} onClick={() => setFormat(f)} style={{ ...ghost, padding: "4px 10px", fontSize: 13, color: format === f ? C.accent : C.dim, border: `1px solid ${format === f ? C.accent : C.line}` }}>{FORMAT_ICON[f]} {FORMATS[f]}</button>
+        ))}
+      </div>
       {manual ? (
         <>
           <span style={label}>Title</span><input style={input} value={m.title} onChange={(e) => setM({ ...m, title: e.target.value })} autoFocus />
@@ -497,7 +681,7 @@ function AddSheet({ onClose, onAdd, existing, defaultShelf }) {
           <span style={label}>Pages</span><input style={input} type="number" inputMode="numeric" value={m.pages} onChange={(e) => setM({ ...m, pages: e.target.value })} />
           <div style={{ display: "flex", gap: 8, marginTop: 16 }}>
             <button disabled={!m.title.trim()} style={{ ...btn(), opacity: m.title.trim() ? 1 : 0.4 }}
-              onClick={() => { onAdd(newBook({ title: m.title.trim(), author: m.author.trim(), pages: parseInt(m.pages, 10) || null, shelf, ...shelfFields(shelf) })); onClose(); }}>Add</button>
+              onClick={() => { onAdd(newBook({ title: m.title.trim(), author: m.author.trim(), pages: parseInt(m.pages, 10) || null, shelf, format, ...shelfFields(shelf) })); onClose(); }}>Add</button>
             <button style={ghost} onClick={() => setManual(false)}>Back to search</button>
           </div>
         </>
@@ -558,6 +742,16 @@ function BookSheet({ book, onClose, onSave, onDelete, finishing }) {
         </div>
       </>}
 
+      <span style={label}>Format</span>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+        {Object.keys(FORMATS).map((f) => (
+          <button key={f} onClick={() => set({ format: f })} style={{ ...btn((b.format || "print") === f ? C.accent : C.card, (b.format || "print") === f ? "#1a1a1a" : C.dim), padding: "6px 12px", fontSize: 13 }}>{FORMAT_ICON[f]} {FORMATS[f]}</button>
+        ))}
+      </div>
+      <span style={label}>From</span>
+      <input style={input} list="bedside-sources" value={b.source || ""} placeholder="Libby, Hoopla, Audible, bought…" onChange={(e) => set({ source: e.target.value })} />
+      <datalist id="bedside-sources">{SOURCE_SUGGESTIONS.map((x) => <option key={x} value={x} />)}</datalist>
+
       {(b.shelf === "finished" || b.shelf === "dnf") && <>
         <span style={label}>Rating</span>
         <Stars value={b.rating} onChange={(r) => set({ rating: r })} size={32} />
@@ -587,6 +781,172 @@ function BookSheet({ book, onClose, onSave, onDelete, finishing }) {
   );
 }
 
+// ---------- library import sheets ----------
+const RELAY_HELP = "https://github.com/meander7/bedside/blob/main/RELAY.md";
+
+function LibbySheet({ onClose, onParsed }) {
+  const fileRef = useRef(null);
+  const [text, setText] = useState("");
+  const [err, setErr] = useState(null);
+  const go = (t) => { try { const c = parseLibby(t); if (!c.length) throw new Error("No books found in that export."); onParsed(c); } catch (e) { setErr(e.message); } };
+  return (
+    <Sheet onClose={onClose} title="Import from Libby">
+      <ol style={{ fontSize: 14, color: C.dim, lineHeight: 1.6, paddingLeft: 20, margin: "4px 0 14px" }}>
+        <li>In Libby, tap <b style={{ color: C.text }}>Shelf</b> → <b style={{ color: C.text }}>Timeline</b>.</li>
+        <li>Tap <b style={{ color: C.text }}>Actions</b> → <b style={{ color: C.text }}>Export Timeline</b> → <b style={{ color: C.text }}>Data</b>.</li>
+        <li>It opens a page full of text. Save it with ⋮ → Download, then choose the file below. Or select all the text, copy it, and paste it in the box.</li>
+      </ol>
+      <button style={btn()} onClick={() => fileRef.current.click()}>Choose file…</button>
+      <input ref={fileRef} type="file" accept=".json,application/json,text/plain" style={{ display: "none" }}
+        onChange={async (e) => { const f = e.target.files[0]; e.target.value = ""; if (f) go(await f.text()); }} />
+      <span style={label}>Or paste it here</span>
+      <textarea style={{ ...input, minHeight: 90, fontSize: 13, fontFamily: "monospace" }} value={text} onChange={(e) => setText(e.target.value)} placeholder='{"version":1,"timeline":[…' />
+      <button style={{ ...btn(C.card2, C.text), marginTop: 10, opacity: text.trim() ? 1 : 0.4 }} disabled={!text.trim()} onClick={() => go(text)}>Import pasted text</button>
+      {err && <div style={{ color: C.accent2, marginTop: 12, fontSize: 14 }}>{err}</div>}
+      <div style={{ fontSize: 12, color: C.dim, marginTop: 16, lineHeight: 1.45 }}>
+        Libby only records when you borrowed and returned things, not whether you finished. You'll get to choose where each book goes before anything is added. Running it again later only brings in what's new.
+      </div>
+    </Sheet>
+  );
+}
+
+function HooplaSheet({ onClose, settings, setSettings, onParsed }) {
+  const h = settings.hoopla || {};
+  const [email, setEmail] = useState(h.email || "");
+  const [password, setPassword] = useState("");
+  const [relay, setRelay] = useState(settings.relay || "");
+  const [busy, setBusy] = useState(null);
+  const [err, setErr] = useState(null);
+  const [tokenMode, setTokenMode] = useState(false);
+  const [token, setToken] = useState("");
+
+  const saveRelay = () => setSettings((s) => ({ ...s, relay: relay.trim() }));
+  const fetchHistory = async (tok) => {
+    setBusy("Reading your Hoopla history…");
+    const rows = await hooplaHistory(relay.trim(), tok);
+    const c = hooplaCandidates(rows);
+    if (!c.length) throw new Error("No ebooks or audiobooks found in your Hoopla history.");
+    onParsed(c);
+  };
+  const run = async (mode) => {
+    setErr(null); saveRelay();
+    try {
+      let tok = h.token;
+      if (mode === "login") { setBusy("Signing in…"); tok = await hooplaLogin(relay.trim(), email.trim(), password); }
+      if (mode === "token") tok = token.trim().replace(/^Bearer\s+/i, "");
+      setSettings((s) => ({ ...s, relay: relay.trim(), hoopla: { email: email.trim() || h.email, token: tok } }));
+      setPassword("");
+      await fetchHistory(tok);
+    } catch (e) {
+      if (e.auth && mode === "saved") setSettings((s) => ({ ...s, hoopla: { email: h.email } }));
+      setErr(e.auth && mode === "login" ? "Hoopla didn't accept that sign-in. If you're sure it's right, Hoopla may not allow password sign-in this way — try the sign-in code option below." : e.message);
+    }
+    setBusy(null);
+  };
+
+  return (
+    <Sheet onClose={onClose} title="Import from Hoopla">
+      {h.token ? (
+        <>
+          <div style={{ fontSize: 15 }}>Connected{h.email ? <> as <b>{h.email}</b></> : ""}</div>
+          <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+            <button style={btn()} disabled={!!busy} onClick={() => run("saved")}>{busy || "Check for new books"}</button>
+            <button style={{ ...ghost, color: C.accent2 }} onClick={() => setSettings((s) => ({ ...s, hoopla: { email: h.email } }))}>Disconnect</button>
+          </div>
+        </>
+      ) : !tokenMode ? (
+        <>
+          <div style={{ fontSize: 14, color: C.dim, lineHeight: 1.45 }}>Sign in with your Hoopla email and password. The password goes to Hoopla once; only the sign-in token is kept on this phone.</div>
+          <span style={label}>Hoopla email</span>
+          <input style={input} type="email" autoComplete="username" value={email} onChange={(e) => setEmail(e.target.value)} />
+          <span style={label}>Password</span>
+          <input style={input} type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} />
+          <button style={{ ...btn(), marginTop: 14, opacity: email && password && relay && !busy ? 1 : 0.5 }} disabled={!email || !password || !relay || !!busy} onClick={() => run("login")}>{busy || "Connect"}</button>
+          <div><button style={{ ...ghost, padding: "10px 0 0" }} onClick={() => setTokenMode(true)}>Use a sign-in code instead →</button></div>
+        </>
+      ) : (
+        <>
+          <div style={{ fontSize: 14, color: C.dim, lineHeight: 1.5 }}>
+            Needs a computer, once. Sign in at hoopladigital.com in Chrome, press <b style={{ color: C.text }}>F12</b>, open the <b style={{ color: C.text }}>Network</b> tab and reload the page. Click any request named <b style={{ color: C.text }}>graphql</b>, find <b style={{ color: C.text }}>Authorization</b> under Request Headers, and copy the long code after "Bearer". Send it to your phone and paste it here.
+          </div>
+          <span style={label}>Sign-in code</span>
+          <textarea style={{ ...input, minHeight: 70, fontSize: 13, fontFamily: "monospace" }} value={token} onChange={(e) => setToken(e.target.value)} />
+          <button style={{ ...btn(), marginTop: 12, opacity: token.trim() && relay && !busy ? 1 : 0.5 }} disabled={!token.trim() || !relay || !!busy} onClick={() => run("token")}>{busy || "Connect"}</button>
+          <div><button style={{ ...ghost, padding: "10px 0 0" }} onClick={() => setTokenMode(false)}>← Back to email and password</button></div>
+        </>
+      )}
+
+      {err && (
+        <div style={{ background: "rgba(229,142,115,.12)", color: C.accent2, borderRadius: 12, padding: 12, marginTop: 14, fontSize: 14, lineHeight: 1.45 }}>
+          {err} {/relay/i.test(err) && <a href={RELAY_HELP} target="_blank" rel="noopener" style={{ color: C.accent }}>Relay instructions</a>}
+        </div>
+      )}
+
+      <span style={label}>Relay address</span>
+      <input style={input} placeholder="https://earshot-relay.yourname.workers.dev" value={relay} onChange={(e) => setRelay(e.target.value)} onBlur={saveRelay} />
+      <div style={{ fontSize: 12, color: C.dim, marginTop: 6, lineHeight: 1.45 }}>
+        The same relay Earshot uses, with its code updated so it knows about Hoopla. <a href={RELAY_HELP} target="_blank" rel="noopener" style={{ color: C.accent }}>How to update or set it up</a>
+      </div>
+      <div style={{ fontSize: 12, color: C.dim, marginTop: 14, lineHeight: 1.45 }}>
+        This uses Hoopla's unofficial website connection, so it can stop working if they change it. Books already imported stay either way. Only ebooks, audiobooks and comics come in — not movies, music or TV.
+      </div>
+    </Sheet>
+  );
+}
+
+const REVIEW_SHELVES = { finished: "Finished", reading: "Reading", dnf: "Didn't finish", tbr: "Up Next", skip: "Skip" };
+
+function ReviewSheet({ candidates, books, onClose, onImport }) {
+  // Match against what's already in Bedside: by import id first, then title + author.
+  const prepared = useMemo(() => candidates.map((c) => {
+    const ex = books.find((b) => b.extId === c.extId) || books.find((b) => norm(b.title) === norm(c.title) && (!c.author || !b.author || norm(b.author) === norm(c.author)));
+    if (!ex) return { ...c, existingId: null, choice: c.suggested };
+    // Already here. Only worth showing if a loan that was "Reading" has since ended.
+    if (ex.shelf === "reading" && !c.active) return { ...c, existingId: ex.id, choice: c.suggested === "reading" ? "finished" : c.suggested, update: true };
+    return null;
+  }).filter(Boolean).sort((a, b) => (b.startedAt || "").localeCompare(a.startedAt || "")), []);
+  const [rows, setRows] = useState(prepared);
+  const set = (i, choice) => setRows(rows.map((r, j) => (j === i ? { ...r, choice } : r)));
+  const setOlder = (choice) => setRows(rows.map((r) => (!r.active && r.choice !== "tbr" ? { ...r, choice } : r)));
+  const count = rows.filter((r) => r.choice !== "skip").length;
+  const skipped = candidates.length - prepared.length;
+
+  return (
+    <Sheet onClose={onClose} title={`Review ${rows.length} book${rows.length === 1 ? "" : "s"}`}>
+      {!rows.length ? (
+        <Empty icon="✓" text="Nothing new" sub={`All ${candidates.length} books from this import are already in Bedside.`} />
+      ) : <>
+        <div style={{ fontSize: 13, color: C.dim, lineHeight: 1.45, marginBottom: 10 }}>
+          Choose where each one goes. Finished dates are when the loan ended, so adjust any you remember better.
+          {skipped > 0 && ` ${skipped} already in Bedside were left out.`}
+        </div>
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 12, alignItems: "center" }}>
+          <span style={{ fontSize: 13, color: C.dim }}>Set all past loans to:</span>
+          {["finished", "dnf", "skip"].map((k) => <button key={k} onClick={() => setOlder(k)} style={{ ...btn(C.card, C.dim), padding: "5px 10px", fontSize: 12 }}>{REVIEW_SHELVES[k]}</button>)}
+        </div>
+        {rows.map((r, i) => (
+          <div key={r.extId} style={{ display: "flex", gap: 10, alignItems: "center", padding: "8px 0", borderBottom: `1px solid ${C.line}`, opacity: r.choice === "skip" ? 0.45 : 1 }}>
+            <Cover book={r} w={38} />
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ fontFamily: "Georgia, serif", fontSize: 15, lineHeight: 1.2 }}>{r.title}</div>
+              <div style={{ color: C.dim, fontSize: 12 }}>{FORMAT_ICON[r.format]} {r.author}</div>
+              <div style={{ color: C.dim, fontSize: 11, marginTop: 2 }}>{r.update ? "Already in Reading · " : ""}{r.note}{r.startedAt ? ` · ${fmtDate(r.startedAt)}` : ""}</div>
+            </div>
+            <select value={r.choice} onChange={(e) => set(i, e.target.value)}
+              style={{ background: C.card2, color: r.choice === "skip" ? C.dim : C.text, borderRadius: 10, padding: "8px 6px", fontSize: 13, maxWidth: 118 }}>
+              {Object.keys(REVIEW_SHELVES).map((k) => <option key={k} value={k}>{REVIEW_SHELVES[k]}</option>)}
+            </select>
+          </div>
+        ))}
+        <div style={{ position: "sticky", bottom: -24, background: C.bg, padding: "14px 0 4px", display: "flex", gap: 8 }}>
+          <button style={btn()} disabled={!count} onClick={() => { onImport(rows.filter((r) => r.choice !== "skip")); onClose(); }}>Add {count} book{count === 1 ? "" : "s"}</button>
+          <button style={ghost} onClick={onClose}>Cancel</button>
+        </div>
+      </>}
+    </Sheet>
+  );
+}
+
 // ---------- app ----------
 const TABS = [
   { id: "reading", label: "Reading", icon: "📖" },
@@ -603,6 +963,8 @@ function App() {
   const [openBook, setOpenBook] = useState(null);
   const [finishing, setFinishing] = useState(null);
   const [toast, setToast] = useState(null);
+  const [libSheet, setLibSheet] = useState(null); // "libby" | "hoopla"
+  const [review, setReview] = useState(null);
 
   useEffect(() => save(BOOKS_KEY, books), [books]);
   useEffect(() => save(SETTINGS_KEY, settings), [settings]);
@@ -633,6 +995,22 @@ function App() {
     setToast(`Imported ${fresh.length} book${fresh.length === 1 ? "" : "s"}${imported.length - fresh.length ? ` (${imported.length - fresh.length} already here)` : ""}`);
   };
 
+  const importCandidates = (rows) => {
+    const created = [];
+    const updates = {};
+    rows.forEach((r, i) => {
+      const shelf = r.choice;
+      const dates = {
+        startedAt: shelf === "tbr" ? null : r.startedAt,
+        finishedAt: shelf === "finished" || shelf === "dnf" ? r.finishedAt || today() : null,
+      };
+      if (r.existingId) updates[r.existingId] = { shelf, ...dates, extId: r.extId, source: r.source };
+      else created.push(newBook({ id: uid() + i, title: r.title, author: r.author, isbn: r.isbn || "", cover: r.cover, format: r.format, source: r.source, extId: r.extId, shelf, addedAt: r.startedAt || today(), ...dates, order: Date.now() + i }));
+    });
+    setBooks((bs) => [...bs.map((b) => (updates[b.id] ? { ...b, ...updates[b.id] } : b)), ...created]);
+    setToast(`Added ${created.length} book${created.length === 1 ? "" : "s"}${Object.keys(updates).length ? `, updated ${Object.keys(updates).length}` : ""}`);
+  };
+
   const yearCount = books.filter((b) => b.shelf === "finished" && (b.finishedAt || "").startsWith(String(new Date().getFullYear()))).length;
 
   return (
@@ -649,7 +1027,8 @@ function App() {
         {tab === "tbr" && <TbrView books={lists.tbr} update={(id, f) => { update(id, f); setToast("Moved to Reading 📖"); }} open={setOpenBook} reorder={reorder} />}
         {tab === "finished" && <FinishedView books={lists.finished} open={setOpenBook} />}
         {tab === "stats" && <StatsView books={books} settings={settings} setSettings={setSettings} onImport={onImport}
-          onReplaceAll={(d) => { setBooks(d.books); if (d.settings) setSettings(d.settings); setToast("Backup restored"); }} />}
+          onReplaceAll={(d) => { setBooks(d.books); if (d.settings) setSettings(d.settings); setToast("Backup restored"); }}
+          onLibby={() => setLibSheet("libby")} onHoopla={() => setLibSheet("hoopla")} />}
       </main>
 
       {tab !== "stats" && (
@@ -673,6 +1052,10 @@ function App() {
         onAdd={(b) => { setBooks((bs) => [...bs, b]); setToast(`Added to ${SHELVES[b.shelf]}`); }} />}
       {openBook && <BookSheet book={openBook} onClose={() => setOpenBook(null)} onSave={replace} onDelete={(id) => setBooks((bs) => bs.filter((b) => b.id !== id))} />}
       {finishing && <BookSheet book={finishing} finishing onClose={() => setFinishing(null)} onSave={(b) => { replace(b); setToast("Added to Finished 🌙"); }} />}
+
+      {libSheet === "libby" && <LibbySheet onClose={() => setLibSheet(null)} onParsed={(c) => { setLibSheet(null); setReview(c); }} />}
+      {libSheet === "hoopla" && <HooplaSheet onClose={() => setLibSheet(null)} settings={settings} setSettings={setSettings} onParsed={(c) => { setLibSheet(null); setReview(c); }} />}
+      {review && <ReviewSheet candidates={review} books={books} onClose={() => setReview(null)} onImport={importCandidates} />}
 
       {toast && (
         <div style={{ position: "fixed", left: "50%", transform: "translateX(-50%)", bottom: "calc(150px + env(safe-area-inset-bottom))", background: C.card2, color: C.text, padding: "10px 18px", borderRadius: 20, fontSize: 14, zIndex: 60, boxShadow: "0 4px 16px rgba(0,0,0,.4)" }}>{toast}</div>

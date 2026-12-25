@@ -1,6 +1,6 @@
 // App shell: network first (so updates show up), cache fallback (so it works offline).
 // Book covers: cache first. Book search API: network only.
-const CACHE = "bedside-v1";
+const CACHE = "bedside-v2";
 const SHELL = ["./", "./index.html", "./app.js", "./manifest.json", "./icon-192.png", "./icon-512.png",
   "https://unpkg.com/react@18/umd/react.production.min.js",
   "https://unpkg.com/react-dom@18/umd/react-dom.production.min.js",
