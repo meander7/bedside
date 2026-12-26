@@ -104,9 +104,22 @@ function parseLibby(text) {
 const HOOPLA_ART = (key) => (key ? `https://cover.hoopladigital.com/${key}_270.jpeg` : null);
 const HOOPLA_BOOK_KINDS = { EBOOK: "ebook", AUDIOBOOK: "audiobook", COMIC: "ebook" };
 
+// What Hoopla answered at each step, with secrets removed — for "Copy troubleshooting details".
+const HOOPLA_LOG = [];
+const redact = (v) => {
+  if (Array.isArray(v)) return v.slice(0, 2).map(redact).concat(v.length > 2 ? [`…${v.length - 2} more`] : []);
+  if (v && typeof v === "object") { const o = {}; Object.keys(v).forEach((k) => { o[k] = /token|password|secret|auth|email|name|patron|card|barcode/i.test(k) && typeof v[k] !== "object" ? "[removed]" : redact(v[k]); }); return o; }
+  if (typeof v === "string") {
+    const t = v.replace(/[^\s@"']+@[^\s@"']+\.[^\s@"']+/g, "[email removed]").replace(/[A-Za-z0-9_\-]{24,}(\.[A-Za-z0-9_\-]+)*/g, "[removed]");
+    return t.length > 120 ? t.slice(0, 60) + "…" : t;
+  }
+  return v;
+};
+const hooplaLog = (entry) => { HOOPLA_LOG.push({ at: new Date().toISOString().slice(11, 19), ...entry }); if (HOOPLA_LOG.length > 30) HOOPLA_LOG.shift(); };
+
 async function hooplaCall(relay, path, { token, json, form } = {}) {
   if (!relay) { const e = new Error("Hoopla needs the relay. Add its address below."); e.blocked = true; throw e; }
-  let res;
+  let res, text;
   try {
     res = await fetch(`${relay.replace(/\/+$/, "")}/hoopla${path}`, {
       method: "POST",
@@ -116,13 +129,19 @@ async function hooplaCall(relay, path, { token, json, form } = {}) {
       },
       body: form ? new URLSearchParams(form).toString() : JSON.stringify(json),
     });
+    text = await res.text();
   } catch (e) {
+    hooplaLog({ path, error: "network: " + e.message });
     const err = new Error("Couldn't reach the relay. Check its address, and that it has the latest code from RELAY.md."); err.blocked = true; throw err;
   }
+  let body = null;
+  try { body = JSON.parse(text); } catch (e) {}
+  hooplaLog({ path, op: json && json.operationName, status: res.status, body: body ? redact(body) : redact(text.slice(0, 200)) });
+  if (res.status === 404 && text.trim() === "Not found") { const e = new Error("The relay doesn't know about Hoopla yet — update its code (see RELAY.md)."); e.blocked = true; throw e; }
   if (res.status === 401 || res.status === 403) { const e = new Error("Hoopla rejected the sign-in."); e.auth = true; throw e; }
-  if (res.status === 404) { const e = new Error("The relay doesn't know about Hoopla yet — update its code (see RELAY.md)."); e.blocked = true; throw e; }
-  if (!res.ok) throw new Error(`Hoopla answered with an error (${res.status}).`);
-  return res.json();
+  if (!res.ok) throw new Error(`Hoopla answered with an error (${res.status}${res.status === 404 ? ", it doesn't recognise this request" : ""}).`);
+  if (!body) throw new Error("Hoopla sent back something unexpected.");
+  return body;
 }
 
 async function hooplaLogin(relay, username, password) {
@@ -824,6 +843,8 @@ function HooplaSheet({ onClose, settings, setSettings, onParsed }) {
   const fetchHistory = async (tok) => {
     setBusy("Reading your Hoopla history…");
     const rows = await hooplaHistory(relay.trim(), tok);
+    const kinds = {}; rows.forEach((r) => { const k = (r.title && r.title.kind && r.title.kind.name) || "?"; kinds[k] = (kinds[k] || 0) + 1; });
+    hooplaLog({ summary: `${rows.length} history items`, kinds, sampleFields: rows[0] ? Object.keys(rows[0]).concat(Object.keys(rows[0].title || {}).map((k) => "title." + k)) : [] });
     const c = hooplaCandidates(rows);
     if (!c.length) throw new Error("No ebooks or audiobooks found in your Hoopla history.");
     onParsed(c);
@@ -879,8 +900,11 @@ function HooplaSheet({ onClose, settings, setSettings, onParsed }) {
       {err && (
         <div style={{ background: "rgba(229,142,115,.12)", color: C.accent2, borderRadius: 12, padding: 12, marginTop: 14, fontSize: 14, lineHeight: 1.45 }}>
           {err} {/relay/i.test(err) && <a href={RELAY_HELP} target="_blank" rel="noopener" style={{ color: C.accent }}>Relay instructions</a>}
+          {HOOPLA_LOG.length > 0 && <div style={{ marginTop: 10 }}><CopyDetails /></div>}
         </div>
       )}
+
+      {!err && HOOPLA_LOG.length > 0 && <div style={{ marginTop: 14 }}><CopyDetails /></div>}
 
       <span style={label}>Relay address</span>
       <input style={input} placeholder="https://earshot-relay.yourname.workers.dev" value={relay} onChange={(e) => setRelay(e.target.value)} onBlur={saveRelay} />
@@ -892,6 +916,18 @@ function HooplaSheet({ onClose, settings, setSettings, onParsed }) {
       </div>
     </Sheet>
   );
+}
+
+function CopyDetails() {
+  const [done, setDone] = useState(false);
+  const report = () => JSON.stringify({ app: "Bedside", when: new Date().toISOString(), browser: navigator.userAgent.replace(/\(.*?\)/, "").trim(), steps: HOOPLA_LOG }, null, 1);
+  const copy = async () => {
+    const t = report();
+    try { await navigator.clipboard.writeText(t); setDone(true); }
+    catch (e) { const ta = document.createElement("textarea"); ta.value = t; document.body.appendChild(ta); ta.select(); document.execCommand("copy"); ta.remove(); setDone(true); }
+    setTimeout(() => setDone(false), 2500);
+  };
+  return <button onClick={copy} style={{ ...btn(C.card2, C.text), padding: "7px 12px", fontSize: 13 }}>{done ? "Copied ✓ — paste it to Claude" : "Copy troubleshooting details"}</button>;
 }
 
 const REVIEW_SHELVES = { finished: "Finished", reading: "Reading", dnf: "Didn't finish", tbr: "Up Next", skip: "Skip" };
